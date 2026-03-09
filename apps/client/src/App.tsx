@@ -5,7 +5,7 @@ import { ApprovalCard } from "./components/ApprovalCard";
 import { InstructionBox } from "./components/InstructionBox";
 import { LogStream } from "./components/LogStream";
 import { SessionStatus } from "./components/SessionStatus";
-import { initialState, reduceState } from "./store/sessionStore";
+import { type ClientState, initialState, reduceState } from "./store/sessionStore";
 
 const CLIENT_ID_KEY = "codex_remote_client_id";
 const RELAY_URL_KEY = "codex_remote_relay";
@@ -53,10 +53,11 @@ export function App() {
           status,
         });
       },
-      onError: (message) => {
+      onError: (error) => {
         dispatch({
           type: "connection.error",
-          message,
+          code: error.code,
+          message: error.message,
         });
       },
     });
@@ -86,6 +87,7 @@ export function App() {
     } catch (error) {
       dispatch({
         type: "connection.error",
+        code: "attach_failed",
         message: error instanceof Error ? error.message : "Failed to attach to remote session.",
       });
     }
@@ -95,6 +97,7 @@ export function App() {
     if (!socket) {
       dispatch({
         type: "connection.error",
+        code: "missing_session_url",
         message: "Missing session URL parameters. Open a relay-generated session URL.",
       });
       return;
@@ -104,17 +107,20 @@ export function App() {
       socket.send(message);
       dispatch({
         type: "connection.error",
+        code: null,
         message: null,
       });
     } catch (error) {
       dispatch({
         type: "connection.error",
+        code: "send_failed",
         message: error instanceof Error ? error.message : "Failed to send message.",
       });
     }
   };
 
-  const isReady = state.connectionStatus === "connected";
+  const issue = describeConnectionIssue(state);
+  const isReady = state.connectionStatus === "connected" && state.relayOnline;
 
   return (
     <main className="app">
@@ -127,7 +133,7 @@ export function App() {
         <div className="hero-meta">
           <span className={`pill pill-${state.connectionStatus}`}>{labelForConnection(state.connectionStatus)}</span>
           <span className={`pill ${state.relayOnline ? "pill-connected" : "pill-disconnected"}`}>
-            {state.relayOnline ? "Host online" : "Host offline"}
+            {hostStatusLabel(state)}
           </span>
           <span className="meta-chip">{state.connectedClients} clients</span>
           <span className="meta-chip">{state.sessionId || "no session"}</span>
@@ -146,10 +152,10 @@ export function App() {
         </section>
       ) : null}
 
-      {state.connectionError || state.lastError ? (
+      {issue ? (
         <section className="card error-card">
-          <div className="label">Connection</div>
-          <div>{state.connectionError ?? state.lastError}</div>
+          <div className="label">{issue.label}</div>
+          <div>{issue.message}</div>
         </section>
       ) : null}
 
@@ -273,4 +279,56 @@ function labelForConnection(status: string): string {
     default:
       return "Idle";
   }
+}
+
+function hostStatusLabel(state: ClientState): string {
+  if (state.connectionStatus !== "connected") {
+    return "Relay offline";
+  }
+
+  return state.relayOnline ? "Host online" : "Host offline";
+}
+
+function describeConnectionIssue(
+  state: ClientState,
+): {
+  label: string;
+  message: string;
+} | null {
+  if (state.connectionErrorCode === "unauthorized" || state.connectionErrorCode === "unknown_session") {
+    return {
+      label: "Session URL",
+      message: "This remote session link is invalid or has expired. Start a new host session and reopen its URL.",
+    };
+  }
+
+  if (state.connectionErrorCode === "host_offline") {
+    return {
+      label: "Host Offline",
+      message: "The relay is reachable, but the local Codex host is offline. Leave this page open while the host reconnects.",
+    };
+  }
+
+  if (state.connectionError) {
+    return {
+      label: "Connection",
+      message: state.connectionError,
+    };
+  }
+
+  if (state.connectionStatus === "connected" && !state.relayOnline) {
+    return {
+      label: "Host Offline",
+      message: "Connected to the relay. Waiting for the local Codex host to come back online.",
+    };
+  }
+
+  if (state.lastError) {
+    return {
+      label: "Session",
+      message: state.lastError,
+    };
+  }
+
+  return null;
 }

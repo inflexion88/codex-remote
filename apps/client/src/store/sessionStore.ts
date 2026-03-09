@@ -18,6 +18,7 @@ export interface ClientState {
   logs: LogEntry[];
   pendingApproval: ApprovalRequest | null;
   connectionStatus: RelaySocketStatus;
+  connectionErrorCode: string | null;
   connectionError: string | null;
   lastError: string | null;
 }
@@ -36,6 +37,7 @@ type ClientAction =
     }
   | {
       type: "connection.error";
+      code: string | null;
       message: string | null;
     };
 
@@ -49,6 +51,7 @@ export const initialState: ClientState = {
   logs: [],
   pendingApproval: null,
   connectionStatus: "idle",
+  connectionErrorCode: null,
   connectionError: null,
   lastError: null,
 };
@@ -61,7 +64,7 @@ export function reduceState(state: ClientState, action: ClientAction): ClientSta
         sessionId: action.session.sessionId,
         sessionTitle: action.session.title,
         connectedClients: action.connectedClients,
-        relayOnline: true,
+        connectionErrorCode: null,
         connectionError: null,
       };
 
@@ -69,11 +72,15 @@ export function reduceState(state: ClientState, action: ClientAction): ClientSta
       return {
         ...state,
         connectionStatus: action.status,
+        relayOnline: action.status === "connected" ? state.relayOnline : false,
+        connectionErrorCode: action.status === "connected" ? null : state.connectionErrorCode,
+        connectionError: action.status === "connected" ? null : state.connectionError,
       };
 
     case "connection.error":
       return {
         ...state,
+        connectionErrorCode: action.code,
         connectionError: action.message,
       };
 
@@ -86,6 +93,7 @@ export function reduceState(state: ClientState, action: ClientAction): ClientSta
         connectedClients: action.payload.session.connectedClients,
         logs: action.payload.logs,
         pendingApproval: action.payload.pendingApproval,
+        lastError: null,
       };
 
     case "session.state":
@@ -103,6 +111,14 @@ export function reduceState(state: ClientState, action: ClientAction): ClientSta
         sessionId: action.payload.sessionId,
         relayOnline: action.payload.online,
         connectedClients: action.payload.connectedClients,
+        connectionErrorCode:
+          action.payload.online && state.connectionErrorCode === "host_offline"
+            ? null
+            : state.connectionErrorCode,
+        connectionError:
+          action.payload.online && state.connectionErrorCode === "host_offline"
+            ? null
+            : state.connectionError,
       };
 
     case "session.output":

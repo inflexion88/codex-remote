@@ -34,7 +34,9 @@ export function SessionStatus({
 
         <div>
           <div className="muted">Host</div>
-          <div className="status-detail">{relayOnline ? "online" : "offline"}</div>
+          <div className="status-detail">
+            {connectionStatus === "connected" ? (relayOnline ? "online" : "offline") : "checking"}
+          </div>
         </div>
 
         <div>

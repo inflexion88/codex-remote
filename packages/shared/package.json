@@ -11,7 +11,8 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.json",
+    "test": "pnpm build && node --test ./test/protocol.test.mjs"
   },
   "dependencies": {
     "zod": "^3.24.2"

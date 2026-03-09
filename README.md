@@ -23,13 +23,13 @@ The local host keeps Codex running on your machine, connects outbound to a relay
 2. Start the relay:
 
    ```bash
-   pnpm dev:relay
+   RELAY_HOST=127.0.0.1 RELAY_PUBLIC_BASE_URL=http://127.0.0.1:8788 RELAY_CLIENT_BASE_URL=http://localhost:4173 pnpm dev:relay
    ```
 
-3. Start the local host in another terminal:
+3. Start the local host in another terminal. `fake` mode is the recommended first run:
 
    ```bash
-   pnpm dev:host
+   ADAPTER_MODE=fake RELAY_HTTP_URL=http://127.0.0.1:8788 pnpm dev:host
    ```
 
    The host registers a remote session and prints a join URL.
@@ -51,4 +51,27 @@ The local host keeps Codex running on your machine, connects outbound to a relay
 - `ADAPTER_MODE=fake` is the fastest way to validate the full remote loop.
 - `ADAPTER_MODE=codex-app-server` is the primary structured integration path.
 - `ADAPTER_MODE=codex-cli` remains available as a fallback wrapper.
-- The relay is intentionally simple and keeps session state in memory for now.
+- The relay keeps session state in memory for now.
+- The host reconnects to the relay after transient disconnects and republishes a fresh snapshot on recovery.
+- New clients receive the relay's latest cached snapshot immediately, even if the host is temporarily offline.
+
+## Verification
+
+```bash
+pnpm build
+pnpm test
+```
+
+Manual runtime checks still matter:
+
+- Start the relay, host, and client with the commands above.
+- Open the host-generated URL in a browser.
+- Confirm logs stream in `fake` mode, approvals render, and approve/reject round-trip correctly.
+- Refresh the client and confirm the session snapshot reloads.
+- Stop the relay briefly and confirm the host reconnects after the relay returns.
+
+## Known Limitations
+
+- The relay is in-memory only. Restarting it drops registered sessions.
+- The web client is responsive, but it is not a packaged native mobile app or a full PWA yet.
+- The CLI and app-server adapters still need broader runtime validation outside `fake` mode.

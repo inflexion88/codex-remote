@@ -1,6 +1,7 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import {
+  EVENT_TYPES,
   hostRegistrationRequestSchema,
   relayClientConnectMessageSchema,
   relayClientPublishMessageSchema,
@@ -8,6 +9,7 @@ import {
   relayHostPublishMessageSchema,
   relaySystemErrorMessageSchema,
   type HostRegistrationResponse,
+  type RelayStatusMessage,
   type ServerMessage,
 } from "@codex-remote/shared";
 import type { RelayConfig } from "./config.js";
@@ -180,6 +182,8 @@ export function createRelayServer(config: RelayConfig) {
 
     const message = relayClientPublishMessageSchema.parse(json);
     if (!session.hostSocket) {
+      sendStatus(socket, session);
+      sendSnapshot(socket, session);
       sendRelayError(socket, "host_offline", "Host is offline for this session.");
       return;
     }
@@ -221,6 +225,7 @@ export function createRelayServer(config: RelayConfig) {
     );
 
     sendPresenceToHost(session);
+    broadcastStatus(session);
   }
 
   function authenticateClient(
@@ -236,7 +241,8 @@ export function createRelayServer(config: RelayConfig) {
       return;
     }
 
-    sessionStore.attachClient(session, clientId, socket);
+    const previousClient = sessionStore.attachClient(session, clientId, socket);
+    previousClient?.close(4002, "Replaced by newer client connection");
     socket.role = "client";
     socket.sessionId = sessionId;
     socket.clientId = clientId;
@@ -254,7 +260,10 @@ export function createRelayServer(config: RelayConfig) {
       }),
     );
 
+    sendStatus(socket, session);
+    sendSnapshot(socket, session);
     sendPresenceToHost(session, clientId);
+    broadcastStatus(session);
   }
 
   function handleSocketClose(socket: AuthedSocket): void {
@@ -263,12 +272,14 @@ export function createRelayServer(config: RelayConfig) {
 
     if (socket.role === "host") {
       sessionStore.detachHost(session, socket);
+      broadcastStatus(session);
       return;
     }
 
     if (socket.role === "client") {
       const clientId = sessionStore.detachClient(session, socket);
       sendPresenceToHost(session, clientId ?? socket.clientId);
+      broadcastStatus(session);
     }
   }
 
@@ -300,6 +311,46 @@ export function createRelayServer(config: RelayConfig) {
     for (const client of session.clients.values()) {
       sendRaw(client, raw);
     }
+  }
+
+  function sendStatus(socket: WebSocket, session: SessionRecord): void {
+    const payload: RelayStatusMessage = {
+      type: "relay.status",
+      payload: {
+        sessionId: session.session.sessionId,
+        online: isSocketOpen(session.hostSocket),
+        connectedClients: session.clients.size,
+        ts: new Date().toISOString(),
+      },
+    };
+
+    sendRaw(socket, JSON.stringify(payload));
+  }
+
+  function broadcastStatus(session: SessionRecord): void {
+    if (session.hostSocket) {
+      sendStatus(session.hostSocket, session);
+    }
+
+    for (const client of session.clients.values()) {
+      sendStatus(client, session);
+    }
+  }
+
+  function sendSnapshot(socket: WebSocket, session: SessionRecord): void {
+    if (!session.lastSnapshot) return;
+
+    sendRaw(
+      socket,
+      JSON.stringify({
+        type: "relay.client.server_message",
+        message: {
+          type: "session.snapshot",
+          eventType: EVENT_TYPES.SESSION_SNAPSHOT,
+          payload: session.lastSnapshot,
+        },
+      }),
+    );
   }
 
   function listen(): Promise<void> {
@@ -374,8 +425,12 @@ function text(res: ServerResponse, statusCode: number, body: string): void {
 }
 
 function sendRaw(socket: WebSocket, raw: string): void {
-  if (socket.readyState !== socket.OPEN) return;
+  if (!isSocketOpen(socket)) return;
   socket.send(raw);
+}
+
+function isSocketOpen(socket: WebSocket | null | undefined): socket is WebSocket {
+  return socket != null && socket.readyState === WebSocket.OPEN;
 }
 
 function sendPong(socket: WebSocket): void {

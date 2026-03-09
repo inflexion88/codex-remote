@@ -11,6 +11,7 @@
     "build:host": "pnpm --filter @codex-remote/host build",
     "dev:client": "pnpm --filter @codex-remote/client dev",
     "build:client": "pnpm --filter @codex-remote/client build",
-    "build": "pnpm -r build"
+    "build": "pnpm -r build",
+    "test": "pnpm --filter @codex-remote/shared test && pnpm --filter @codex-remote/relay test"
   }
 }

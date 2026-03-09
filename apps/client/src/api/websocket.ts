@@ -8,6 +8,11 @@ import {
 } from "@codex-remote/shared";
 
 export type RelaySocketStatus = "idle" | "connecting" | "connected" | "reconnecting" | "disconnected" | "error";
+export interface RelaySocketError {
+  code: string;
+  message: string;
+  fatal?: boolean;
+}
 
 interface RemoteSocketOptions {
   websocketUrl: string;
@@ -17,14 +22,17 @@ interface RemoteSocketOptions {
   onReady: (session: RemoteSessionInfo, connectedClients: number) => void;
   onMessage: (message: ServerMessage | RelayStatusMessage) => void;
   onStatusChange: (status: RelaySocketStatus) => void;
-  onError: (message: string) => void;
+  onError: (error: RelaySocketError) => void;
 }
 
 export class RemoteSocket {
   private ws: WebSocket | null = null;
   private shouldReconnect = true;
   private reconnectTimer: number | null = null;
+  private heartbeatTimer: number | null = null;
   private hasConnected = false;
+  private reconnectAttempts = 0;
+  private lastErrorCode: string | null = null;
 
   constructor(private readonly options: RemoteSocketOptions) {}
 
@@ -48,7 +56,9 @@ export class RemoteSocket {
 
   disconnect(): void {
     this.shouldReconnect = false;
+    this.lastErrorCode = null;
     this.clearReconnectTimer();
+    this.clearHeartbeatTimer();
     this.ws?.close();
     this.ws = null;
   }
@@ -58,6 +68,7 @@ export class RemoteSocket {
     this.ws = new WebSocket(this.options.websocketUrl);
 
     this.ws.onopen = () => {
+      this.clearReconnectTimer();
       this.ws?.send(
         JSON.stringify({
           type: "relay.client.connect",
@@ -73,22 +84,36 @@ export class RemoteSocket {
         const parsed = this.parseMessage(event.data as string);
         this.handleMessage(parsed);
       } catch (error) {
-        this.options.onError(error instanceof Error ? error.message : "Invalid relay message.");
+        this.lastErrorCode = "invalid_message";
+        this.options.onError({
+          code: "invalid_message",
+          message: error instanceof Error ? error.message : "Invalid relay message.",
+        });
         this.options.onStatusChange("error");
       }
     };
 
     this.ws.onerror = () => {
+      if (!this.lastErrorCode) {
+        this.options.onError({
+          code: "transport_error",
+          message: this.hasConnected
+            ? "Relay transport interrupted. Attempting to reconnect."
+            : "Failed to reach the relay.",
+        });
+      }
       this.options.onStatusChange("error");
     };
 
     this.ws.onclose = () => {
       this.ws = null;
+      this.clearHeartbeatTimer();
       if (!this.shouldReconnect) {
         this.options.onStatusChange("disconnected");
         return;
       }
 
+      this.lastErrorCode = null;
       this.options.onStatusChange(this.hasConnected ? "reconnecting" : "error");
       this.scheduleReconnect();
     };
@@ -98,6 +123,9 @@ export class RemoteSocket {
     switch (message.type) {
       case "relay.client.ready":
         this.hasConnected = true;
+        this.reconnectAttempts = 0;
+        this.lastErrorCode = null;
+        this.startHeartbeat();
         this.options.onReady(message.payload.session, message.payload.connectedClients);
         this.options.onStatusChange("connected");
         return;
@@ -111,8 +139,18 @@ export class RemoteSocket {
         return;
 
       case "relay.system.error":
-        this.options.onError(message.payload.message);
+        this.lastErrorCode = message.payload.code;
+        this.options.onError({
+          code: message.payload.code,
+          message: message.payload.message,
+          fatal: isTerminalRelayError(message.payload.code),
+        });
         this.options.onStatusChange("error");
+        if (isTerminalRelayError(message.payload.code)) {
+          this.shouldReconnect = false;
+          this.clearReconnectTimer();
+          this.ws?.close(1008, "Fatal relay error");
+        }
         return;
 
       case "system.pong":
@@ -127,10 +165,12 @@ export class RemoteSocket {
 
   private scheduleReconnect(): void {
     this.clearReconnectTimer();
+    const delayMs = Math.min(1_500 * 2 ** this.reconnectAttempts, 8_000);
+    this.reconnectAttempts += 1;
     this.reconnectTimer = window.setTimeout(() => {
       if (!this.shouldReconnect) return;
       this.open("reconnecting");
-    }, 1500);
+    }, delayMs);
   }
 
   private clearReconnectTimer(): void {
@@ -138,4 +178,30 @@ export class RemoteSocket {
     window.clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
   }
+
+  private startHeartbeat(): void {
+    this.clearHeartbeatTimer();
+    this.heartbeatTimer = window.setInterval(() => {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
+
+      this.ws.send(
+        JSON.stringify({
+          type: "system.ping",
+          ts: new Date().toISOString(),
+        }),
+      );
+    }, 20_000);
+  }
+
+  private clearHeartbeatTimer(): void {
+    if (this.heartbeatTimer == null) return;
+    window.clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+  }
+}
+
+function isTerminalRelayError(code: string): boolean {
+  return code === "unauthorized" || code === "unknown_session";
 }

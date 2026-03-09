@@ -102,8 +102,10 @@ export class SessionStore {
     }
   }
 
-  attachClient(session: SessionRecord, clientId: string, socket: WebSocket): void {
+  attachClient(session: SessionRecord, clientId: string, socket: WebSocket): WebSocket | null {
+    const previous = session.clients.get(clientId) ?? null;
     session.clients.set(clientId, socket);
+    return previous;
   }
 
   detachClient(session: SessionRecord, socket: WebSocket): string | null {
