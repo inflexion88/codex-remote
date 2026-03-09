@@ -1,0 +1,16 @@
+{
+  "name": "codex-remote",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.6.3",
+  "scripts": {
+    "postinstall": "pnpm --filter @codex-remote/shared build",
+    "dev:relay": "pnpm --filter @codex-remote/relay dev",
+    "build:relay": "pnpm --filter @codex-remote/relay build",
+    "dev:host": "pnpm --filter @codex-remote/host dev",
+    "build:host": "pnpm --filter @codex-remote/host build",
+    "dev:client": "pnpm --filter @codex-remote/client dev",
+    "build:client": "pnpm --filter @codex-remote/client build",
+    "build": "pnpm -r build"
+  }
+}
