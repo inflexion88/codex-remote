@@ -4,6 +4,8 @@ import {
   EVENT_TYPES,
   relayClientIncomingMessageSchema,
   relayHostIncomingMessageSchema,
+  relayClientConnectMessageSchema,
+  relayControlMessageSchema,
   relaySystemErrorMessageSchema,
   serverMessageSchema,
 } from "../dist/index.js";
@@ -37,6 +39,13 @@ test("session snapshot messages enforce canonical payload shape", () => {
         connectedClients: 1,
       },
       logs: [],
+      terminal: {
+        mode: "pty",
+        cols: 96,
+        rows: 28,
+        scrollback: "\u001b[32mhello\u001b[0m\r\n",
+        maxScrollbackChars: 120000,
+      },
       pendingApproval: null,
     },
   };
@@ -68,4 +77,45 @@ test("relay system error messages retain scoped codes and messages", () => {
   };
 
   assert.deepEqual(relaySystemErrorMessageSchema.parse(message), message);
+});
+
+test("terminal output messages retain raw terminal chunks", () => {
+  const message = {
+    type: "terminal.output",
+    eventType: EVENT_TYPES.TERMINAL_OUTPUT,
+    payload: {
+      sessionId: "session-123",
+      data: "\u001b[2J\u001b[Hcodex>\r\n",
+      ts: "2026-03-09T12:00:00.000Z",
+    },
+  };
+
+  assert.equal(serverMessageSchema.parse(message).type, "terminal.output");
+});
+
+test("client connect requires a viewer token instead of a raw URL join token", () => {
+  const message = {
+    type: "relay.client.connect",
+    sessionId: "session-123",
+    viewerToken: "viewer-token-123",
+    clientId: "client-123",
+  };
+
+  assert.equal(relayClientConnectMessageSchema.parse(message).type, "relay.client.connect");
+});
+
+test("relay control messages carry viewer role and write access", () => {
+  const message = {
+    type: "relay.control",
+    payload: {
+      sessionId: "session-123",
+      controllerClientId: "client-123",
+      viewerRole: "controller",
+      canWrite: true,
+      ts: "2026-03-09T12:00:00.000Z",
+    },
+  };
+
+  assert.deepEqual(relayControlMessageSchema.parse(message), message);
+  assert.deepEqual(relayClientIncomingMessageSchema.parse(message), message);
 });

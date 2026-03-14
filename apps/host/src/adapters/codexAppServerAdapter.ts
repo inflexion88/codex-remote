@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import type { ApprovalRequest, LogEntry } from "@codex-remote/shared";
+import type { ApprovalRequest, LogEntry, TerminalSize } from "@codex-remote/shared";
 import type { AgentAdapter, AgentEvent, StartSessionInput } from "./agentAdapter.js";
 
 interface CodexAppServerAdapterOptions {
@@ -26,6 +26,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
   private threadId: string | null = null;
   private requestMap = new Map<string, PendingRpcRequest>();
   private stdoutBuffer = "";
+  private terminalInputBuffer = "";
 
   constructor(options: CodexAppServerAdapterOptions = {}) {
     this.codexCommand = options.codexCommand ?? "codex";
@@ -40,7 +41,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
 
     this.sessionId = input.sessionId;
 
-    this.child = spawn(this.codexCommand, ["app-server", "--listen", "stdio://"], {
+    this.child = spawn(this.codexCommand, ["app-server"], {
       cwd: this.cwd,
       env: {
         ...process.env,
@@ -137,6 +138,31 @@ export class CodexAppServerAdapter implements AgentAdapter {
     });
   }
 
+  async sendTerminalInput(sessionId: string, data: string): Promise<void> {
+    this.ensureSession(sessionId);
+    this.emitTerminal(data);
+    this.terminalInputBuffer += data.replace(/\r/g, "\n");
+
+    const instructions: string[] = [];
+    while (true) {
+      const newlineIndex = this.terminalInputBuffer.indexOf("\n");
+      if (newlineIndex === -1) break;
+
+      const nextInstruction = this.terminalInputBuffer.slice(0, newlineIndex).trim();
+      this.terminalInputBuffer = this.terminalInputBuffer.slice(newlineIndex + 1);
+
+      if (nextInstruction) {
+        instructions.push(nextInstruction);
+      }
+    }
+
+    for (const instruction of instructions) {
+      await this.sendInstruction(sessionId, instruction);
+    }
+  }
+
+  async resizeTerminal(_sessionId: string, _size: TerminalSize): Promise<void> {}
+
   async approve(sessionId: string, approvalId: string): Promise<void> {
     this.ensureSession(sessionId);
     this.ensureThread();
@@ -204,6 +230,21 @@ export class CodexAppServerAdapter implements AgentAdapter {
         },
       });
     }
+
+    this.emitTerminal(chunk);
+  }
+
+  private emitTerminal(data: string): void {
+    if (!this.sessionId || !data) return;
+
+    this.emit({
+      type: "agent.terminal",
+      payload: {
+        sessionId: this.sessionId,
+        data,
+        ts: new Date().toISOString(),
+      },
+    });
   }
 
   private handleStdout(chunk: string): void {
@@ -335,5 +376,6 @@ export class CodexAppServerAdapter implements AgentAdapter {
     this.sessionId = null;
     this.threadId = null;
     this.stdoutBuffer = "";
+    this.terminalInputBuffer = "";
   }
 }

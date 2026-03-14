@@ -5,6 +5,8 @@ import {
   type LogEntry,
   type SessionSnapshot,
   type SessionSummary,
+  type TerminalSize,
+  type TerminalState,
 } from "@codex-remote/shared";
 import type { AgentAdapter, AgentEvent } from "../adapters/agentAdapter.js";
 import { AuditStore } from "../storage/auditStore.js";
@@ -26,6 +28,14 @@ type SessionManagerEvent =
       payload: {
         sessionId: string;
         entry: LogEntry;
+      };
+    }
+  | {
+      type: typeof EVENT_TYPES.TERMINAL_OUTPUT;
+      payload: {
+        sessionId: string;
+        data: string;
+        ts: string;
       };
     }
   | {
@@ -68,6 +78,9 @@ type SessionManagerEvent =
 interface CreateSessionManagerInput {
   adapter: AgentAdapter;
   maxLogEntries?: number;
+  maxTerminalChars?: number;
+  terminalMode: "pty" | "structured";
+  initialTerminalSize: TerminalSize;
   auditStore?: AuditStore;
 }
 
@@ -77,15 +90,21 @@ export class SessionManager {
   private readonly approvalManager = new ApprovalManager();
   private readonly bus = new EventBus<SessionManagerEvent>();
   private readonly maxLogEntries: number;
+  private readonly maxTerminalChars: number;
+  private readonly terminalMode: "pty" | "structured";
   private readonly auditStore?: AuditStore;
 
   private summary: SessionSummary | null = null;
   private logs: LogEntry[] = [];
+  private terminal: TerminalState;
   private unsubscribeAdapter: (() => void) | null = null;
 
   constructor(input: CreateSessionManagerInput) {
     this.adapter = input.adapter;
     this.maxLogEntries = input.maxLogEntries ?? 500;
+    this.maxTerminalChars = input.maxTerminalChars ?? 120_000;
+    this.terminalMode = input.terminalMode;
+    this.terminal = this.createInitialTerminalState(input.initialTerminalSize);
     this.auditStore = input.auditStore;
   }
 
@@ -117,6 +136,7 @@ export class SessionManager {
     return {
       session: this.summary,
       logs: [...this.logs],
+      terminal: { ...this.terminal },
       pendingApproval: this.approvalManager.getPending(),
     };
   }
@@ -129,12 +149,47 @@ export class SessionManager {
     this.stateMachine.force("idle");
     this.approvalManager.clearPending();
     this.logs = [];
+    this.terminal = this.createInitialTerminalState(this.terminal);
     this.summary = null;
   }
 
-  async startSession(sessionId: string, task?: string): Promise<void> {
+  async startSession(
+    sessionId: string,
+    task?: string,
+    options: {
+      resumeSessionId?: string;
+      resumeLast?: boolean;
+    } = {},
+  ): Promise<void> {
     if (!this.canStartFreshSession()) {
       throw new Error(`Cannot start a new session while status=${this.stateMachine.getStatus()}.`);
+    }
+
+    this.openSession(sessionId, task);
+
+    this.emitStateChange(EVENT_TYPES.SESSION_STARTED);
+    await this.writeAudit({
+      type: "session.start_requested",
+      sessionId,
+      task: task ?? null,
+      ts: this.summary!.createdAt,
+    });
+
+    await this.adapter.startSession({
+      sessionId,
+      task,
+      resumeSessionId: options.resumeSessionId,
+      resumeLast: options.resumeLast,
+      terminalSize: {
+        cols: this.terminal.cols,
+        rows: this.terminal.rows,
+      },
+    });
+  }
+
+  openSession(sessionId: string, task?: string): void {
+    if (!this.canStartFreshSession()) {
+      throw new Error(`Cannot open a new session while status=${this.stateMachine.getStatus()}.`);
     }
 
     if (this.summary) {
@@ -155,22 +210,48 @@ export class SessionManager {
     };
 
     this.logs = [];
+    this.terminal = this.createInitialTerminalState(this.terminal);
     this.approvalManager.clearPending();
+  }
 
-    this.emitStateChange(EVENT_TYPES.SESSION_STARTED);
-    await this.writeAudit({
-      type: "session.start_requested",
-      sessionId,
-      task: task ?? null,
-      ts: now,
+  failSession(sessionId: string, message: string, code = "session_error"): void {
+    if (!this.summary || this.summary.id !== sessionId) {
+      this.openSession(sessionId);
+    }
+
+    this.stateMachine.force("failed");
+    this.touchSummary({ status: this.stateMachine.getStatus() });
+
+    this.bus.emit({
+      type: EVENT_TYPES.SESSION_FAILED,
+      payload: {
+        sessionId,
+        message,
+        code,
+        ts: new Date().toISOString(),
+      },
     });
-
-    await this.adapter.startSession({ sessionId, task });
   }
 
   async sendInstruction(instruction: string): Promise<void> {
     this.requireSummary();
     await this.adapter.sendInstruction(this.summary!.id, instruction);
+  }
+
+  async sendTerminalInput(data: string): Promise<void> {
+    this.requireSummary();
+    await this.adapter.sendTerminalInput(this.summary!.id, data);
+  }
+
+  async resizeTerminal(size: TerminalSize): Promise<void> {
+    this.requireSummary();
+    this.terminal = {
+      ...this.terminal,
+      cols: size.cols,
+      rows: size.rows,
+    };
+    await this.adapter.resizeTerminal(this.summary!.id, size);
+    this.emitSnapshot();
   }
 
   async approve(approvalId: string, clientId: string): Promise<ApprovalResolution> {
@@ -284,6 +365,15 @@ export class SessionManager {
         return;
       }
 
+      case "agent.terminal": {
+        this.pushTerminalData(event.payload.data);
+        this.bus.emit({
+          type: EVENT_TYPES.TERMINAL_OUTPUT,
+          payload: event.payload,
+        });
+        return;
+      }
+
       case "agent.approval_required": {
         this.stateMachine.transition("waiting_for_approval");
         this.approvalManager.setPending(event.payload.approval);
@@ -389,6 +479,25 @@ export class SessionManager {
     if (this.logs.length > this.maxLogEntries) {
       this.logs = this.logs.slice(-this.maxLogEntries);
     }
+  }
+
+  private pushTerminalData(data: string): void {
+    if (!data) return;
+
+    this.terminal = {
+      ...this.terminal,
+      scrollback: `${this.terminal.scrollback}${data}`.slice(-this.maxTerminalChars),
+    };
+  }
+
+  private createInitialTerminalState(size: TerminalSize): TerminalState {
+    return {
+      mode: this.terminalMode,
+      cols: size.cols,
+      rows: size.rows,
+      scrollback: "",
+      maxScrollbackChars: this.maxTerminalChars,
+    };
   }
 
   private emitStateChange(type: typeof EVENT_TYPES.SESSION_STARTED | typeof EVENT_TYPES.SESSION_STATE_CHANGED): void {

@@ -1,6 +1,7 @@
 import {
   relayClientIncomingMessageSchema,
   type ClientMessage,
+  type RelayControlMessage,
   type RelayClientIncomingMessage,
   type RelayStatusMessage,
   type RemoteSessionInfo,
@@ -17,10 +18,15 @@ export interface RelaySocketError {
 interface RemoteSocketOptions {
   websocketUrl: string;
   sessionId: string;
-  joinToken: string;
+  viewerToken: string;
   clientId: string;
-  onReady: (session: RemoteSessionInfo, connectedClients: number) => void;
-  onMessage: (message: ServerMessage | RelayStatusMessage) => void;
+  onReady: (
+    session: RemoteSessionInfo,
+    connectedClients: number,
+    viewerRole: "viewer" | "controller",
+    canWrite: boolean,
+  ) => void;
+  onMessage: (message: ServerMessage | RelayStatusMessage | RelayControlMessage) => void;
   onStatusChange: (status: RelaySocketStatus) => void;
   onError: (error: RelaySocketError) => void;
 }
@@ -65,21 +71,31 @@ export class RemoteSocket {
 
   private open(status: RelaySocketStatus): void {
     this.options.onStatusChange(status);
-    this.ws = new WebSocket(this.options.websocketUrl);
+    const socket = new WebSocket(this.options.websocketUrl);
+    this.ws = socket;
 
-    this.ws.onopen = () => {
+    socket.onopen = () => {
+      if (this.ws !== socket) {
+        socket.close();
+        return;
+      }
+
       this.clearReconnectTimer();
-      this.ws?.send(
+      socket.send(
         JSON.stringify({
           type: "relay.client.connect",
           sessionId: this.options.sessionId,
-          joinToken: this.options.joinToken,
+          viewerToken: this.options.viewerToken,
           clientId: this.options.clientId,
         }),
       );
     };
 
-    this.ws.onmessage = (event) => {
+    socket.onmessage = (event) => {
+      if (this.ws !== socket) {
+        return;
+      }
+
       try {
         const parsed = this.parseMessage(event.data as string);
         this.handleMessage(parsed);
@@ -93,7 +109,15 @@ export class RemoteSocket {
       }
     };
 
-    this.ws.onerror = () => {
+    socket.onerror = () => {
+      if (this.ws !== socket) {
+        return;
+      }
+
+      if (this.hasConnected) {
+        return;
+      }
+
       if (!this.lastErrorCode) {
         this.options.onError({
           code: "transport_error",
@@ -105,7 +129,11 @@ export class RemoteSocket {
       this.options.onStatusChange("error");
     };
 
-    this.ws.onclose = () => {
+    socket.onclose = () => {
+      if (this.ws !== socket) {
+        return;
+      }
+
       this.ws = null;
       this.clearHeartbeatTimer();
       if (!this.shouldReconnect) {
@@ -126,7 +154,12 @@ export class RemoteSocket {
         this.reconnectAttempts = 0;
         this.lastErrorCode = null;
         this.startHeartbeat();
-        this.options.onReady(message.payload.session, message.payload.connectedClients);
+        this.options.onReady(
+          message.payload.session,
+          message.payload.connectedClients,
+          message.payload.viewerRole,
+          message.payload.canWrite,
+        );
         this.options.onStatusChange("connected");
         return;
 
@@ -135,6 +168,7 @@ export class RemoteSocket {
         return;
 
       case "relay.status":
+      case "relay.control":
         this.options.onMessage(message);
         return;
 

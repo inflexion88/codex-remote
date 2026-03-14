@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import type { ApprovalRequest, LogEntry } from "@codex-remote/shared";
+import type { ApprovalRequest, LogEntry, TerminalSize } from "@codex-remote/shared";
 import type { AgentAdapter, AgentEvent, StartSessionInput } from "./agentAdapter.js";
 
 export class FakeAgentAdapter implements AgentAdapter {
@@ -8,6 +8,7 @@ export class FakeAgentAdapter implements AgentAdapter {
   private sessionId: string | null = null;
   private timers = new Set<NodeJS.Timeout>();
   private pendingApproval: ApprovalRequest | null = null;
+  private inputBuffer = "";
 
   async startSession(input: StartSessionInput): Promise<void> {
     if (this.sessionId) {
@@ -76,6 +77,28 @@ export class FakeAgentAdapter implements AgentAdapter {
 
     this.timers.add(t);
   }
+
+  async sendTerminalInput(sessionId: string, data: string): Promise<void> {
+    this.ensureSession(sessionId);
+    this.emitTerminal(data);
+    this.inputBuffer += data.replace(/\r/g, "\n");
+
+    while (true) {
+      const newlineIndex = this.inputBuffer.indexOf("\n");
+      if (newlineIndex === -1) {
+        break;
+      }
+
+      const nextInstruction = this.inputBuffer.slice(0, newlineIndex).trim();
+      this.inputBuffer = this.inputBuffer.slice(newlineIndex + 1);
+
+      if (nextInstruction) {
+        await this.sendInstruction(sessionId, nextInstruction);
+      }
+    }
+  }
+
+  async resizeTerminal(_sessionId: string, _size: TerminalSize): Promise<void> {}
 
   async approve(sessionId: string, approvalId: string): Promise<void> {
     this.ensureSession(sessionId);
@@ -174,11 +197,26 @@ export class FakeAgentAdapter implements AgentAdapter {
         entry,
       },
     });
+
+    this.emitTerminal(`${line}\r\n`);
   }
 
   private queueLog(stream: "stdout" | "stderr" | "system", line: string, delay: number): void {
     const t = setTimeout(() => this.emitLog(stream, line), delay);
     this.timers.add(t);
+  }
+
+  private emitTerminal(data: string): void {
+    if (!this.sessionId || !data) return;
+
+    this.emit({
+      type: "agent.terminal",
+      payload: {
+        sessionId: this.sessionId,
+        data,
+        ts: new Date().toISOString(),
+      },
+    });
   }
 
   private ensureSession(sessionId: string): void {
@@ -193,6 +231,7 @@ export class FakeAgentAdapter implements AgentAdapter {
     }
     this.timers.clear();
     this.pendingApproval = null;
+    this.inputBuffer = "";
     this.sessionId = null;
   }
 }

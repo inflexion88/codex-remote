@@ -1,4 +1,4 @@
-import type { ApprovalRequest, LogEntry } from "@codex-remote/shared";
+import type { ApprovalRequest, LogEntry, TerminalSize } from "@codex-remote/shared";
 
 export type AgentEvent =
   | {
@@ -14,6 +14,14 @@ export type AgentEvent =
       payload: {
         sessionId: string;
         entry: LogEntry;
+      };
+    }
+  | {
+      type: "agent.terminal";
+      payload: {
+        sessionId: string;
+        data: string;
+        ts: string;
       };
     }
   | {
@@ -51,11 +59,16 @@ export type AgentEvent =
 export interface StartSessionInput {
   sessionId: string;
   task?: string;
+  resumeSessionId?: string;
+  resumeLast?: boolean;
+  terminalSize: TerminalSize;
 }
 
 export interface AgentAdapter {
   startSession(input: StartSessionInput): Promise<void>;
   sendInstruction(sessionId: string, instruction: string): Promise<void>;
+  sendTerminalInput(sessionId: string, data: string): Promise<void>;
+  resizeTerminal(sessionId: string, size: TerminalSize): Promise<void>;
   approve(sessionId: string, approvalId: string): Promise<void>;
   reject(sessionId: string, approvalId: string, reason?: string): Promise<void>;
   stop(sessionId: string): Promise<void>;

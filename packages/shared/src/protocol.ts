@@ -1,25 +1,47 @@
 import type {
+  AuthLoginRequest,
+  AuthLoginResponse,
   ApprovalRequest,
   ApprovalResolution,
+  ConversationItem,
   HostRegistrationRequest,
   HostRegistrationResponse,
   LogEntry,
+  ActivityEntry,
+  RelayControlPayload,
   RelayErrorPayload,
   RelayStatusPayload,
   RelayPresencePayload,
+  RemoteThreadSummary,
   RemoteSessionInfo,
   SessionSnapshot,
   SessionStatus,
+  TerminalSize,
+  ViewerRedeemRequest,
+  ViewerRedeemResponse,
+  ViewerRole,
+  WorkspaceSnapshot,
 } from "./types.js";
 import type { EventType } from "./events.js";
 
 export type ClientMessage =
   | AttachSessionMessage
+  | ClaimControlMessage
+  | ReleaseControlMessage
+  | WorkspaceRefreshMessage
+  | ThreadOpenMessage
+  | ThreadNewMessage
+  | TurnStartMessage
+  | TurnSteerMessage
+  | TurnInterruptMessage
+  | ApprovalRespondMessage
   | SendInstructionMessage
   | ApproveActionMessage
   | RejectActionMessage
   | StopSessionMessage
   | ResumeSessionMessage
+  | TerminalInputMessage
+  | TerminalResizeMessage
   | PingMessage;
 
 export type ServerMessage =
@@ -29,14 +51,75 @@ export type ServerMessage =
   | SessionErrorMessage
   | ApprovalRequestMessage
   | ApprovalResolvedMessage
+  | WorkspaceSnapshotMessage
+  | TerminalOutputMessage
   | AckMessage
   | PongMessage;
 
 export interface AttachSessionMessage {
   type: "session.attach";
   sessionId: string;
-  authToken: string;
   clientId: string;
+}
+
+export interface ClaimControlMessage {
+  type: "session.claim_control";
+  sessionId: string;
+  clientId: string;
+}
+
+export interface ReleaseControlMessage {
+  type: "session.release_control";
+  sessionId: string;
+  clientId: string;
+}
+
+export interface WorkspaceRefreshMessage {
+  type: "workspace.refresh";
+  sessionId: string;
+  clientId: string;
+}
+
+export interface ThreadOpenMessage {
+  type: "thread.open";
+  sessionId: string;
+  clientId: string;
+  threadId: string;
+}
+
+export interface ThreadNewMessage {
+  type: "thread.new";
+  sessionId: string;
+  clientId: string;
+  input?: string;
+}
+
+export interface TurnStartMessage {
+  type: "turn.start";
+  sessionId: string;
+  clientId: string;
+  input: string;
+}
+
+export interface TurnSteerMessage {
+  type: "turn.steer";
+  sessionId: string;
+  clientId: string;
+  input: string;
+}
+
+export interface TurnInterruptMessage {
+  type: "turn.interrupt";
+  sessionId: string;
+  clientId: string;
+}
+
+export interface ApprovalRespondMessage {
+  type: "approval.respond";
+  sessionId: string;
+  clientId: string;
+  approvalId: string;
+  decision: string;
 }
 
 export interface SendInstructionMessage {
@@ -71,6 +154,20 @@ export interface ResumeSessionMessage {
   type: "session.resume";
   sessionId: string;
   clientId: string;
+}
+
+export interface TerminalInputMessage {
+  type: "terminal.input";
+  sessionId: string;
+  clientId: string;
+  data: string;
+}
+
+export interface TerminalResizeMessage {
+  type: "terminal.resize";
+  sessionId: string;
+  clientId: string;
+  size: TerminalSize;
 }
 
 export interface PingMessage {
@@ -135,6 +232,22 @@ export interface ApprovalResolvedMessage {
   };
 }
 
+export interface WorkspaceSnapshotMessage {
+  type: "workspace.snapshot";
+  eventType: EventType;
+  payload: WorkspaceSnapshot;
+}
+
+export interface TerminalOutputMessage {
+  type: "terminal.output";
+  eventType: EventType;
+  payload: {
+    sessionId: string;
+    data: string;
+    ts: string;
+  };
+}
+
 export interface AckMessage {
   type: "system.ack";
   payload: {
@@ -156,10 +269,20 @@ export interface RelayStatusMessage {
   payload: RelayStatusPayload;
 }
 
+export interface RelayControlMessage {
+  type: "relay.control";
+  payload: RelayControlPayload;
+}
+
+export interface AuthLoginRequestMessage extends AuthLoginRequest {}
+export interface AuthLoginResponseMessage extends AuthLoginResponse {}
+export interface ViewerRedeemRequestMessage extends ViewerRedeemRequest {}
+export interface ViewerRedeemResponseMessage extends ViewerRedeemResponse {}
+
 export interface RelayClientConnectMessage {
   type: "relay.client.connect";
   sessionId: string;
-  joinToken: string;
+  viewerToken: string;
   clientId: string;
 }
 
@@ -174,6 +297,8 @@ export interface RelayClientReadyMessage {
     session: RemoteSessionInfo;
     clientId: string;
     connectedClients: number;
+    viewerRole: ViewerRole;
+    canWrite: boolean;
     ts: string;
   };
 }
@@ -225,6 +350,7 @@ export type RelayClientIncomingMessage =
   | RelayClientReadyMessage
   | RelayClientServerMessage
   | RelayStatusMessage
+  | RelayControlMessage
   | RelaySystemErrorMessage
   | PongMessage;
 

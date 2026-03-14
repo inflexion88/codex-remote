@@ -4,7 +4,7 @@
   "private": true,
   "packageManager": "pnpm@10.6.3",
   "scripts": {
-    "postinstall": "pnpm --filter @codex-remote/shared build",
+    "postinstall": "node ./scripts/fix-node-pty.mjs && pnpm --filter @codex-remote/shared build",
     "dev:relay": "pnpm --filter @codex-remote/relay dev",
     "build:relay": "pnpm --filter @codex-remote/relay build",
     "dev:host": "pnpm --filter @codex-remote/host dev",

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import type { ApprovalKind, ApprovalRequest, LogEntry } from "@codex-remote/shared";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { spawn, type IPty } from "node-pty";
+import type { ApprovalKind, ApprovalRequest, LogEntry, TerminalSize } from "@codex-remote/shared";
 import type { AgentAdapter, AgentEvent, StartSessionInput } from "./agentAdapter.js";
 
 interface PendingApprovalController {
@@ -14,6 +15,9 @@ interface CodexCliAdapterOptions {
   codexArgs?: string[];
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  resumeMode?: "fresh" | "last" | "id";
+  resumeId?: string;
+  localMirror?: boolean;
 }
 
 export class CodexCliAdapter implements AgentAdapter {
@@ -22,37 +26,66 @@ export class CodexCliAdapter implements AgentAdapter {
   private readonly codexArgs: string[];
   private readonly cwd?: string;
   private readonly env?: NodeJS.ProcessEnv;
+  private readonly resumeMode: "fresh" | "last" | "id";
+  private readonly resumeId?: string;
+  private readonly localMirror: boolean;
 
-  private child: ChildProcessWithoutNullStreams | null = null;
+  private pty: IPty | null = null;
   private activeSessionId: string | null = null;
   private pendingApproval: PendingApprovalController | null = null;
+  private logBuffer = "";
+  private stopWaiters: Array<() => void> = [];
+  private localMirrorAttached = false;
+  private localMirrorRawMode = false;
+  private readonly localInputHandler = (chunk: string | Buffer) => {
+    if (!this.pty) {
+      return;
+    }
+
+    this.pty.write(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+  };
 
   constructor(options: CodexCliAdapterOptions = {}) {
     this.codexCommand = options.codexCommand ?? "codex";
     this.codexArgs = options.codexArgs ?? [];
     this.cwd = options.cwd;
     this.env = options.env;
+    this.resumeMode = options.resumeMode ?? "fresh";
+    this.resumeId = options.resumeId;
+    this.localMirror = options.localMirror ?? process.stdin.isTTY ?? false;
   }
 
   async startSession(input: StartSessionInput): Promise<void> {
-    if (this.child) {
-      throw new Error("Codex process already running.");
+    if (this.pty) {
+      throw new Error("Codex PTY already running.");
     }
 
     this.activeSessionId = input.sessionId;
 
     const args = [...this.codexArgs];
-    if (input.task?.trim()) {
+    if (input.resumeSessionId?.trim()) {
+      args.push("resume", input.resumeSessionId.trim());
+    } else if (input.resumeLast) {
+      args.push("resume", "--last");
+    } else if (this.resumeMode === "id" && this.resumeId) {
+      args.push("resume", this.resumeId);
+    } else if (this.resumeMode === "last") {
+      args.push("resume", "--last");
+    } else if (input.task?.trim()) {
       args.push(input.task.trim());
     }
 
-    this.child = spawn(this.codexCommand, args, {
+    const launch = resolvePtyLaunch(this.codexCommand, args);
+
+    this.pty = spawn(launch.command, launch.args, {
+      name: process.env.TERM || "xterm-256color",
+      cols: input.terminalSize.cols,
+      rows: input.terminalSize.rows,
       cwd: this.cwd,
       env: {
         ...process.env,
         ...this.env,
       },
-      stdio: "pipe",
     });
 
     this.emit({
@@ -64,29 +97,24 @@ export class CodexCliAdapter implements AgentAdapter {
       },
     });
 
-    this.child.stdout.on("data", (chunk: Buffer) => {
-      this.handleOutput("stdout", chunk.toString("utf8"));
+    this.pty.onData((data) => {
+      if (this.localMirrorAttached) {
+        process.stdout.write(data);
+      }
+      this.emitTerminal(data);
+      this.handleLogBuffer(data);
     });
 
-    this.child.stderr.on("data", (chunk: Buffer) => {
-      this.handleOutput("stderr", chunk.toString("utf8"));
-    });
+    this.attachLocalMirror();
 
-    this.child.on("error", (error) => {
-      this.emit({
-        type: "agent.failed",
-        payload: {
-          sessionId: input.sessionId,
-          message: error.message,
-          details: { stack: error.stack },
-          ts: new Date().toISOString(),
-        },
-      });
+    const resumedInstruction = input.task?.trim();
+    if ((this.resumeMode === "id" || this.resumeMode === "last") && resumedInstruction) {
+      setTimeout(() => {
+        this.pty?.write(`${resumedInstruction}\r`);
+      }, 900);
+    }
 
-      this.cleanup();
-    });
-
-    this.child.on("close", (code, signal) => {
+    this.pty.onExit(({ exitCode, signal }) => {
       const sessionId = this.activeSessionId ?? input.sessionId;
 
       if (signal) {
@@ -97,7 +125,7 @@ export class CodexCliAdapter implements AgentAdapter {
             ts: new Date().toISOString(),
           },
         });
-      } else if (code === 0) {
+      } else if (exitCode === 0) {
         this.emit({
           type: "agent.completed",
           payload: {
@@ -110,8 +138,8 @@ export class CodexCliAdapter implements AgentAdapter {
           type: "agent.failed",
           payload: {
             sessionId,
-            message: `Codex exited with code ${code ?? "unknown"}.`,
-            code: code == null ? undefined : String(code),
+            message: `Codex exited with code ${exitCode ?? "unknown"}.`,
+            code: exitCode == null ? undefined : String(exitCode),
             ts: new Date().toISOString(),
           },
         });
@@ -123,9 +151,21 @@ export class CodexCliAdapter implements AgentAdapter {
 
   async sendInstruction(sessionId: string, instruction: string): Promise<void> {
     this.ensureSession(sessionId);
-    this.ensureChild();
+    this.ensurePty();
 
-    this.child!.stdin.write(`${instruction.trim()}\n`);
+    this.pty!.write(`${instruction.trim()}\r`);
+  }
+
+  async sendTerminalInput(sessionId: string, data: string): Promise<void> {
+    this.ensureSession(sessionId);
+    this.ensurePty();
+    this.pty!.write(data);
+  }
+
+  async resizeTerminal(sessionId: string, size: TerminalSize): Promise<void> {
+    this.ensureSession(sessionId);
+    this.ensurePty();
+    this.pty!.resize(size.cols, size.rows);
   }
 
   async approve(sessionId: string, approvalId: string): Promise<void> {
@@ -154,9 +194,11 @@ export class CodexCliAdapter implements AgentAdapter {
 
   async stop(sessionId: string): Promise<void> {
     this.ensureSession(sessionId);
-    this.ensureChild();
-
-    this.child!.kill("SIGTERM");
+    this.ensurePty();
+    await new Promise<void>((resolve) => {
+      this.stopWaiters.push(resolve);
+      this.pty!.kill("SIGTERM");
+    });
   }
 
   onEvent(listener: (event: AgentEvent) => void): () => void {
@@ -170,20 +212,44 @@ export class CodexCliAdapter implements AgentAdapter {
     this.emitter.emit("event", event);
   }
 
-  private handleOutput(stream: "stdout" | "stderr", rawText: string): void {
+  private emitTerminal(data: string): void {
+    const sessionId = this.activeSessionId;
+    if (!sessionId || !data) return;
+
+    this.emit({
+      type: "agent.terminal",
+      payload: {
+        sessionId,
+        data,
+        ts: new Date().toISOString(),
+      },
+    });
+  }
+
+  private handleLogBuffer(rawText: string): void {
     const sessionId = this.activeSessionId;
     if (!sessionId) return;
 
-    const lines = rawText
-      .split(/\r?\n/)
-      .map((line) => line.trimEnd())
-      .filter((line) => line.length > 0);
+    this.logBuffer += rawText.replace(/\r(?!\n)/g, "\n");
 
-    for (const line of lines) {
+    while (true) {
+      const newlineIndex = this.logBuffer.indexOf("\n");
+      if (newlineIndex === -1) {
+        break;
+      }
+
+      const rawLine = this.logBuffer.slice(0, newlineIndex);
+      this.logBuffer = this.logBuffer.slice(newlineIndex + 1);
+
+      const line = stripAnsi(rawLine).trimEnd();
+      if (!line.trim()) {
+        continue;
+      }
+
       const logEntry: LogEntry = {
         id: randomUUID(),
         ts: new Date().toISOString(),
-        stream,
+        stream: "stdout",
         line,
       };
 
@@ -246,13 +312,13 @@ export class CodexCliAdapter implements AgentAdapter {
   }
 
   private async pauseForApproval(sessionId: string, approval: ApprovalRequest): Promise<void> {
-    this.ensureChild();
+    this.ensurePty();
 
     const decision = await new Promise<{ decision: "approved" | "rejected"; reason?: string }>(
       (resolve) => {
         this.pendingApproval = {
           approval,
-          resolve: (decision, reason) => resolve({ decision, reason }),
+          resolve: (nextDecision, reason) => resolve({ decision: nextDecision, reason }),
         };
 
         this.emit({
@@ -266,19 +332,19 @@ export class CodexCliAdapter implements AgentAdapter {
     );
 
     if (decision.decision === "approved") {
-      this.child!.stdin.write("yes\n");
+      this.pty!.write("yes\r");
       return;
     }
 
-    this.child!.stdin.write("no\n");
+    this.pty!.write("no\r");
     if (decision.reason?.trim()) {
-      this.child!.stdin.write(`${decision.reason.trim()}\n`);
+      this.pty!.write(`${decision.reason.trim()}\r`);
     }
   }
 
-  private ensureChild(): void {
-    if (!this.child) {
-      throw new Error("Codex process is not running.");
+  private ensurePty(): void {
+    if (!this.pty) {
+      throw new Error("Codex PTY is not running.");
     }
   }
 
@@ -289,8 +355,96 @@ export class CodexCliAdapter implements AgentAdapter {
   }
 
   private cleanup(): void {
+    this.detachLocalMirror();
     this.pendingApproval = null;
-    this.child = null;
+    this.logBuffer = "";
+    this.pty = null;
     this.activeSessionId = null;
+    const waiters = this.stopWaiters.splice(0);
+    for (const resolve of waiters) {
+      resolve();
+    }
+  }
+
+  private attachLocalMirror(): void {
+    if (!this.localMirror || this.localMirrorAttached || !process.stdin.isTTY || !process.stdout.isTTY) {
+      return;
+    }
+
+    const stdin = process.stdin;
+    this.localMirrorRawMode = Boolean(stdin.isRaw);
+    stdin.setRawMode?.(true);
+    stdin.resume();
+    stdin.on("data", this.localInputHandler);
+    this.localMirrorAttached = true;
+  }
+
+  private detachLocalMirror(): void {
+    if (!this.localMirrorAttached || !process.stdin.isTTY) {
+      this.localMirrorAttached = false;
+      return;
+    }
+
+    const stdin = process.stdin;
+    stdin.off("data", this.localInputHandler);
+    stdin.setRawMode?.(this.localMirrorRawMode);
+    this.localMirrorAttached = false;
+  }
+}
+
+function stripAnsi(value: string): string {
+  return value.replace(/\u001B\[[0-9;?]*[ -/]*[@-~]/g, "");
+}
+
+function resolvePtyLaunch(
+  codexCommand: string,
+  args: string[],
+): {
+  command: string;
+  args: string[];
+} {
+  const resolvedPath = tryResolvePath(codexCommand);
+  if (!resolvedPath) {
+    return {
+      command: codexCommand,
+      args,
+    };
+  }
+
+  if (!looksLikeNodeScript(resolvedPath)) {
+    return {
+      command: resolvedPath,
+      args,
+    };
+  }
+
+  return {
+    command: process.execPath,
+    args: [resolvedPath, ...args],
+  };
+}
+
+function tryResolvePath(command: string): string | null {
+  if (!command.includes("/") || !existsSync(command)) {
+    return null;
+  }
+
+  try {
+    return realpathSync(command);
+  } catch {
+    return command;
+  }
+}
+
+function looksLikeNodeScript(commandPath: string): boolean {
+  if (/\.(?:[cm]?js|mjs|ts)$/i.test(commandPath)) {
+    return true;
+  }
+
+  try {
+    const header = readFileSync(commandPath, "utf8").slice(0, 160);
+    return header.startsWith("#!") && header.includes("node");
+  } catch {
+    return false;
   }
 }
