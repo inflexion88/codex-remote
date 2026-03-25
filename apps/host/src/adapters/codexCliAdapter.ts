@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { execFile } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { spawn, type IPty } from "node-pty";
 import type { ApprovalKind, ApprovalRequest, LogEntry, TerminalSize } from "@codex-remote/shared";
@@ -13,46 +14,46 @@ interface PendingApprovalController {
 interface CodexCliAdapterOptions {
   codexCommand?: string;
   codexArgs?: string[];
+  tmuxCommand?: string;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   resumeMode?: "fresh" | "last" | "id";
   resumeId?: string;
-  localMirror?: boolean;
+  openLocalClient?: boolean;
 }
 
 export class CodexCliAdapter implements AgentAdapter {
   private readonly emitter = new EventEmitter();
   private readonly codexCommand: string;
   private readonly codexArgs: string[];
+  private readonly tmuxCommand: string;
   private readonly cwd?: string;
   private readonly env?: NodeJS.ProcessEnv;
   private readonly resumeMode: "fresh" | "last" | "id";
   private readonly resumeId?: string;
-  private readonly localMirror: boolean;
+  private readonly openLocalClient: boolean;
 
   private pty: IPty | null = null;
   private activeSessionId: string | null = null;
+  private activeTmuxSession: string | null = null;
+  private terminalSize: TerminalSize = {
+    cols: 96,
+    rows: 28,
+  };
   private pendingApproval: PendingApprovalController | null = null;
   private logBuffer = "";
   private stopWaiters: Array<() => void> = [];
-  private localMirrorAttached = false;
-  private localMirrorRawMode = false;
-  private readonly localInputHandler = (chunk: string | Buffer) => {
-    if (!this.pty) {
-      return;
-    }
-
-    this.pty.write(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
-  };
+  private stopping = false;
 
   constructor(options: CodexCliAdapterOptions = {}) {
     this.codexCommand = options.codexCommand ?? "codex";
     this.codexArgs = options.codexArgs ?? [];
+    this.tmuxCommand = options.tmuxCommand ?? "tmux";
     this.cwd = options.cwd;
     this.env = options.env;
     this.resumeMode = options.resumeMode ?? "fresh";
     this.resumeId = options.resumeId;
-    this.localMirror = options.localMirror ?? process.stdin.isTTY ?? false;
+    this.openLocalClient = options.openLocalClient ?? process.platform === "darwin";
   }
 
   async startSession(input: StartSessionInput): Promise<void> {
@@ -61,32 +62,34 @@ export class CodexCliAdapter implements AgentAdapter {
     }
 
     this.activeSessionId = input.sessionId;
+    this.terminalSize = input.terminalSize;
+    this.stopping = false;
 
-    const args = [...this.codexArgs];
-    if (input.resumeSessionId?.trim()) {
-      args.push("resume", input.resumeSessionId.trim());
-    } else if (input.resumeLast) {
-      args.push("resume", "--last");
-    } else if (this.resumeMode === "id" && this.resumeId) {
-      args.push("resume", this.resumeId);
-    } else if (this.resumeMode === "last") {
-      args.push("resume", "--last");
-    } else if (input.task?.trim()) {
-      args.push(input.task.trim());
+    await this.ensureTmuxAvailable();
+
+    const codexArgs = this.buildCodexArgs(input);
+    const launch = resolvePtyLaunch(this.codexCommand, codexArgs);
+    const tmuxSession = buildTmuxSessionName(input.sessionId);
+    const shellCommand = buildShellCommand(launch.command, launch.args);
+
+    await execTmux(this.tmuxCommand, [
+      "new-session",
+      "-d",
+      "-s",
+      tmuxSession,
+      "-x",
+      String(input.terminalSize.cols),
+      "-y",
+      String(input.terminalSize.rows),
+      ...(this.cwd ? ["-c", this.cwd] : []),
+      shellCommand,
+    ], this.env);
+
+    this.activeTmuxSession = tmuxSession;
+    this.attachTmuxClient(input.terminalSize);
+    if (this.openLocalClient) {
+      void this.openLocalTmuxClient(tmuxSession);
     }
-
-    const launch = resolvePtyLaunch(this.codexCommand, args);
-
-    this.pty = spawn(launch.command, launch.args, {
-      name: process.env.TERM || "xterm-256color",
-      cols: input.terminalSize.cols,
-      rows: input.terminalSize.rows,
-      cwd: this.cwd,
-      env: {
-        ...process.env,
-        ...this.env,
-      },
-    });
 
     this.emit({
       type: "agent.started",
@@ -97,62 +100,17 @@ export class CodexCliAdapter implements AgentAdapter {
       },
     });
 
-    this.pty.onData((data) => {
-      if (this.localMirrorAttached) {
-        process.stdout.write(data);
-      }
-      this.emitTerminal(data);
-      this.handleLogBuffer(data);
-    });
-
-    this.attachLocalMirror();
-
     const resumedInstruction = input.task?.trim();
-    if ((this.resumeMode === "id" || this.resumeMode === "last") && resumedInstruction) {
+    if ((this.resumeMode === "id" || this.resumeMode === "last" || input.resumeLast || input.resumeSessionId) && resumedInstruction) {
       setTimeout(() => {
         this.pty?.write(`${resumedInstruction}\r`);
       }, 900);
     }
-
-    this.pty.onExit(({ exitCode, signal }) => {
-      const sessionId = this.activeSessionId ?? input.sessionId;
-
-      if (signal) {
-        this.emit({
-          type: "agent.stopped",
-          payload: {
-            sessionId,
-            ts: new Date().toISOString(),
-          },
-        });
-      } else if (exitCode === 0) {
-        this.emit({
-          type: "agent.completed",
-          payload: {
-            sessionId,
-            ts: new Date().toISOString(),
-          },
-        });
-      } else {
-        this.emit({
-          type: "agent.failed",
-          payload: {
-            sessionId,
-            message: `Codex exited with code ${exitCode ?? "unknown"}.`,
-            code: exitCode == null ? undefined : String(exitCode),
-            ts: new Date().toISOString(),
-          },
-        });
-      }
-
-      this.cleanup();
-    });
   }
 
   async sendInstruction(sessionId: string, instruction: string): Promise<void> {
     this.ensureSession(sessionId);
     this.ensurePty();
-
     this.pty!.write(`${instruction.trim()}\r`);
   }
 
@@ -165,6 +123,7 @@ export class CodexCliAdapter implements AgentAdapter {
   async resizeTerminal(sessionId: string, size: TerminalSize): Promise<void> {
     this.ensureSession(sessionId);
     this.ensurePty();
+    this.terminalSize = size;
     this.pty!.resize(size.cols, size.rows);
   }
 
@@ -194,10 +153,27 @@ export class CodexCliAdapter implements AgentAdapter {
 
   async stop(sessionId: string): Promise<void> {
     this.ensureSession(sessionId);
-    this.ensurePty();
+    this.stopping = true;
+
+    const tmuxSession = this.activeTmuxSession;
+    if (tmuxSession) {
+      try {
+        await execTmux(this.tmuxCommand, ["kill-session", "-t", tmuxSession], this.env);
+      } catch (error) {
+        if (!(error instanceof Error) || !/can't find session/i.test(error.message)) {
+          throw error;
+        }
+      }
+    }
+
+    if (!this.pty) {
+      this.cleanup();
+      return;
+    }
+
     await new Promise<void>((resolve) => {
       this.stopWaiters.push(resolve);
-      this.pty!.kill("SIGTERM");
+      this.pty?.kill("SIGTERM");
     });
   }
 
@@ -206,6 +182,89 @@ export class CodexCliAdapter implements AgentAdapter {
     return () => {
       this.emitter.off("event", listener);
     };
+  }
+
+  private buildCodexArgs(input: StartSessionInput): string[] {
+    const args = [...this.codexArgs];
+    if (input.resumeSessionId?.trim()) {
+      args.push("resume", input.resumeSessionId.trim());
+    } else if (input.resumeLast) {
+      args.push("resume", "--last");
+    } else if (this.resumeMode === "id" && this.resumeId) {
+      args.push("resume", this.resumeId);
+    } else if (this.resumeMode === "last") {
+      args.push("resume", "--last");
+    } else if (input.task?.trim()) {
+      args.push(input.task.trim());
+    }
+
+    return args;
+  }
+
+  private attachTmuxClient(size: TerminalSize): void {
+    if (!this.activeTmuxSession) {
+      throw new Error("No tmux session available to attach.");
+    }
+
+    const pty = spawn(this.tmuxCommand, ["attach-session", "-t", this.activeTmuxSession], {
+      name: process.env.TERM || "xterm-256color",
+      cols: size.cols,
+      rows: size.rows,
+      cwd: this.cwd,
+      env: {
+        ...process.env,
+        ...this.env,
+      },
+    });
+
+    this.pty = pty;
+
+    pty.onData((data) => {
+      this.emitTerminal(data);
+      this.handleLogBuffer(data);
+    });
+
+    pty.onExit(({ exitCode, signal }) => {
+      const sessionId = this.activeSessionId;
+      const tmuxSession = this.activeTmuxSession;
+
+      if (!this.stopping && sessionId && tmuxSession) {
+        void this.recoverTmuxClient(sessionId, tmuxSession, exitCode, signal);
+        return;
+      }
+
+      if (sessionId) {
+        if (this.stopping || signal) {
+          this.emit({
+            type: "agent.stopped",
+            payload: {
+              sessionId,
+              ts: new Date().toISOString(),
+            },
+          });
+        } else if (exitCode === 0) {
+          this.emit({
+            type: "agent.completed",
+            payload: {
+              sessionId,
+              ts: new Date().toISOString(),
+            },
+          });
+        } else {
+          this.emit({
+            type: "agent.failed",
+            payload: {
+              sessionId,
+              message: `Codex exited with code ${exitCode ?? "unknown"}.`,
+              code: exitCode == null ? undefined : String(exitCode),
+              ts: new Date().toISOString(),
+            },
+          });
+        }
+      }
+
+      this.cleanup();
+    });
   }
 
   private emit(event: AgentEvent): void {
@@ -344,7 +403,7 @@ export class CodexCliAdapter implements AgentAdapter {
 
   private ensurePty(): void {
     if (!this.pty) {
-      throw new Error("Codex PTY is not running.");
+      throw new Error("Codex tmux client is not running.");
     }
   }
 
@@ -355,40 +414,89 @@ export class CodexCliAdapter implements AgentAdapter {
   }
 
   private cleanup(): void {
-    this.detachLocalMirror();
     this.pendingApproval = null;
     this.logBuffer = "";
     this.pty = null;
     this.activeSessionId = null;
+    this.activeTmuxSession = null;
+    this.stopping = false;
     const waiters = this.stopWaiters.splice(0);
     for (const resolve of waiters) {
       resolve();
     }
   }
 
-  private attachLocalMirror(): void {
-    if (!this.localMirror || this.localMirrorAttached || !process.stdin.isTTY || !process.stdout.isTTY) {
+  private async recoverTmuxClient(
+    sessionId: string,
+    tmuxSession: string,
+    exitCode: number | undefined,
+    signal: number | undefined,
+  ): Promise<void> {
+    this.pty = null;
+
+    if (!(await this.tmuxSessionExists(tmuxSession))) {
+      this.emit({
+        type: "agent.failed",
+        payload: {
+          sessionId,
+          message: `Codex session disconnected (exit=${exitCode ?? "unknown"}, signal=${signal ?? "none"}).`,
+          code: exitCode == null ? undefined : String(exitCode),
+          ts: new Date().toISOString(),
+        },
+      });
+      this.cleanup();
       return;
     }
 
-    const stdin = process.stdin;
-    this.localMirrorRawMode = Boolean(stdin.isRaw);
-    stdin.setRawMode?.(true);
-    stdin.resume();
-    stdin.on("data", this.localInputHandler);
-    this.localMirrorAttached = true;
+    try {
+      this.attachTmuxClient(this.terminalSize);
+    } catch (error) {
+      this.emit({
+        type: "agent.failed",
+        payload: {
+          sessionId,
+          message: error instanceof Error ? error.message : "Failed to reattach tmux client.",
+          details: error,
+          ts: new Date().toISOString(),
+        },
+      });
+      this.cleanup();
+    }
   }
 
-  private detachLocalMirror(): void {
-    if (!this.localMirrorAttached || !process.stdin.isTTY) {
-      this.localMirrorAttached = false;
+  private async ensureTmuxAvailable(): Promise<void> {
+    try {
+      await execTmux(this.tmuxCommand, ["-V"], this.env);
+    } catch {
+      throw new Error(
+        `tmux is required for the secure remote terminal path. Install tmux and ensure ${this.tmuxCommand} is available.`,
+      );
+    }
+  }
+
+  private async tmuxSessionExists(sessionName: string): Promise<boolean> {
+    try {
+      await execTmux(this.tmuxCommand, ["has-session", "-t", sessionName], this.env);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async openLocalTmuxClient(sessionName: string): Promise<void> {
+    if (process.platform !== "darwin") {
       return;
     }
 
-    const stdin = process.stdin;
-    stdin.off("data", this.localInputHandler);
-    stdin.setRawMode?.(this.localMirrorRawMode);
-    this.localMirrorAttached = false;
+    const shellLine = [
+      ...(this.cwd ? [`cd ${shellQuote(this.cwd)}`] : []),
+      `exec ${buildShellCommand(this.tmuxCommand, ["attach-session", "-t", sessionName])}`,
+    ].join("; ");
+
+    await execFileAsync("osascript", [
+      "-e",
+      `tell application "Terminal" to do script "${escapeAppleScriptString(shellLine)}"`,
+    ]);
   }
 }
 
@@ -447,4 +555,61 @@ function looksLikeNodeScript(commandPath: string): boolean {
   } catch {
     return false;
   }
+}
+
+function buildTmuxSessionName(sessionId: string): string {
+  const normalized = sessionId
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return `codex-remote-${normalized || "session"}`;
+}
+
+function buildShellCommand(command: string, args: string[]): string {
+  return [command, ...args].map(shellQuote).join(" ");
+}
+
+function shellQuote(value: string): string {
+  if (!value) {
+    return "''";
+  }
+
+  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(value)) {
+    return value;
+  }
+
+  return `'${value.replace(/'/g, `'\"'\"'`)}'`;
+}
+
+function escapeAppleScriptString(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function execTmux(tmuxCommand: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
+  return execFileAsync(tmuxCommand, args, env);
+}
+
+function execFileAsync(command: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      command,
+      args,
+      {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          ...env,
+        },
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          reject(new Error(stderr?.trim() || stdout?.trim() || error.message));
+          return;
+        }
+
+        resolve(stdout.toString());
+      },
+    );
+  });
 }

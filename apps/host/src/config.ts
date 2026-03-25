@@ -5,6 +5,8 @@ export interface HostConfig {
   sessionMode: "portal" | "launch-new";
   codexCommand: string;
   codexArgs: string[];
+  tmuxCommand: string;
+  tmuxOpenLocalClient: boolean;
   codexCwd?: string;
   codexResumeMode: "fresh" | "last" | "id";
   codexResumeId?: string;
@@ -19,6 +21,14 @@ export interface HostConfig {
   relayHttpUrl: string;
   ownerEmail: string;
   ownerPassword: string;
+}
+
+function parseBoolean(value: string | undefined, fallback: boolean): boolean {
+  if (!value) return fallback;
+  const normalized = value.trim().toLowerCase();
+  if (["1", "true", "yes", "on"].includes(normalized)) return true;
+  if (["0", "false", "no", "off"].includes(normalized)) return false;
+  return fallback;
 }
 
 function parseNumber(value: string | undefined, fallback: number): number {
@@ -48,6 +58,8 @@ export function loadConfig(): HostConfig {
     sessionMode: rawSessionMode === "portal" ? "portal" : "launch-new",
     codexCommand: process.env.CODEX_COMMAND?.trim() || "codex",
     codexArgs: parseArgs(process.env.CODEX_ARGS),
+    tmuxCommand: process.env.TMUX_COMMAND?.trim() || "tmux",
+    tmuxOpenLocalClient: parseBoolean(process.env.TMUX_OPEN_LOCAL_CLIENT, process.platform === "darwin"),
     codexCwd: process.env.CODEX_CWD?.trim() || process.cwd(),
     codexResumeMode: process.env.CODEX_RESUME_ID?.trim()
       ? "id"
@@ -56,7 +68,7 @@ export function loadConfig(): HostConfig {
         : "fresh",
     codexResumeId: process.env.CODEX_RESUME_ID?.trim() || undefined,
     maxLogEntries: parseNumber(process.env.MAX_LOG_ENTRIES, 500),
-    maxTerminalChars: parseNumber(process.env.MAX_TERMINAL_CHARS, 120_000),
+    maxTerminalChars: parseNumber(process.env.MAX_TERMINAL_CHARS, 36_000),
     terminalCols: parseNumber(process.env.TERMINAL_COLS, 96),
     terminalRows: parseNumber(process.env.TERMINAL_ROWS, 28),
     requestedSessionId: process.env.SESSION_ID?.trim() || stableSessionId,

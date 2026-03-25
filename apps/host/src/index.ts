@@ -86,9 +86,11 @@ async function main(): Promise<void> {
       : new CodexCliAdapter({
           codexCommand: config.codexCommand,
           codexArgs: config.codexArgs,
+          tmuxCommand: config.tmuxCommand,
           cwd: config.codexCwd,
           resumeMode: config.codexResumeMode,
           resumeId: config.codexResumeId,
+          openLocalClient: config.tmuxOpenLocalClient,
         });
 
   const sessionManager = new SessionManager({

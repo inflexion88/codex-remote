@@ -55,7 +55,7 @@ export function TerminalView({ terminal, generation, interactive, onInput, onRes
       fontWeight: 400,
       lineHeight: 1.25,
       letterSpacing: 0.1,
-      scrollback: 4000,
+      scrollback: 1200,
       theme: {
         background: "#0b0d10",
         foreground: "#e6edf3",
@@ -73,6 +73,10 @@ export function TerminalView({ terminal, generation, interactive, onInput, onRes
     fitAddonRef.current = fitAddon;
 
     const disposeInput = instance.onData((data) => {
+      if (isTerminalHandshakeResponse(data)) {
+        return;
+      }
+
       inputRef.current(data);
     });
 
@@ -259,4 +263,13 @@ function hasViewportDelta(previous: number, next: number): boolean {
   }
 
   return Math.abs(previous - next) >= VIEWPORT_DELTA_PX;
+}
+
+function isTerminalHandshakeResponse(data: string): boolean {
+  return (
+    /^\u001b\[\>[0-9;]*c$/.test(data) ||
+    /^\u001b\[\?[0-9;]*c$/.test(data) ||
+    /^\u001b\[[0-9;]*;[0-9;]*R$/.test(data) ||
+    /^\u001b\[[0-9;]*;[0-9;]*t$/.test(data)
+  );
 }

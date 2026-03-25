@@ -219,14 +219,14 @@ function createTerminalState(): TerminalState {
     cols: 96,
     rows: 28,
     scrollback: "",
-    maxScrollbackChars: 120_000,
+    maxScrollbackChars: 36_000,
     unsupportedReason: null,
   };
 }
 
 function appendTerminalData(terminal: TerminalState, data: string): TerminalState {
   const next = `${terminal.scrollback}${data}`;
-  const maxChars = terminal.maxScrollbackChars || 120_000;
+  const maxChars = terminal.maxScrollbackChars || 36_000;
 
   return {
     ...terminal,
