@@ -2,46 +2,55 @@
 
 ## Purpose
 
-This repo is a reconstructed prototype of "Codex Remote," not a fully bootstrapped production app. Treat the code as the source of truth and avoid assuming missing tooling, generated files, or finished product behavior.
+This repo is a working prototype of `codex-remote`: a secure remote terminal for a local Codex session. The current source of truth is the tmux-backed `codex-cli` host path, not the older app-server shell experiments.
 
 ## Repo Map
 
-- `apps/relay`: self-hostable relay that registers remote sessions and routes host/client WebSocket traffic.
-- `apps/host`: local bridge that runs near Codex, owns the active session, and connects outbound to the relay.
-- `apps/client`: web-first React/Vite Codex workspace that signs in, attaches to the relay as the owner, and renders threads, conversation items, approvals, and activity.
-- `packages/shared`: shared protocol, types, event names, and zod schemas. Update this first when changing wire contracts.
-- `packages/codex-protocol`: wrapper around generated Codex app-server types. `src/generated` is expected to be absent until schemas are generated locally.
-- `codex-remote-from-dump-snippets.md`: source dump that this repo was reconstructed from. Useful for provenance, not runtime.
+- `apps/relay`: relay for login, attach, session registration, and host/client websocket traffic
+- `apps/host`: local bridge that launches Codex inside tmux and streams a browser terminal
+- `apps/client`: React/Vite browser terminal UI
+- `packages/shared`: shared protocol, schemas, event names, and wire types
+- `packages/codex-protocol`: placeholder wrapper for generated Codex app-server types
 
 ## Runtime Model
 
-- The host is the system owner. It creates and tracks one active session summary, log buffer, pending approval, and client count.
-- The relay is now both a control-plane stub and transport layer. Hosts log in over HTTP, register a session, and connect to `/ws` as the session owner. Clients log in, attach to the owned session, and then connect with a short-lived viewer token.
-- The client is a structured Codex workbench. Threads and conversation items are primary, while terminal mirroring is a compatibility fallback rather than the default surface.
-- Public remote use should be outbound-only from the host. Do not add new inbound host ports unless you are intentionally restoring a local-only dev mode.
-- Adapter modes:
-- `fake`: scripted demo adapter for flow validation only.
-- `codex-cli`: wraps a dedicated local `codex` CLI PTY and is a compatibility path.
-- `codex-app-server`: talks JSON-RPC over stdio to `codex app-server` and is the primary product path.
+- The host is the owner of the active remote session.
+- The primary runtime path is:
+  - `ADAPTER_MODE=codex-cli`
+  - `HOST_SESSION_MODE=launch-new`
+  - Codex launched locally inside `tmux`
+  - browser attached through relay auth plus viewer token
+- `tmux` is currently the session multiplexer that lets a local visible terminal and a remote browser coexist without direct PTY-size coupling.
+- The client is terminal-first. `xterm` is the main UX.
+- The relay is outbound-only from the host. Do not add inbound host ports for the main product path.
+
+## Adapter Modes
+
+- `codex-cli`: primary product path
+- `fake`: demo/testing path only
+- `codex-app-server`: experimental/legacy path, not the main runtime
+- `codex-live`: experimental/legacy path, not the main runtime
+
+If you change default behavior, keep the docs and env examples aligned with the actual default in `apps/host/src/config.ts`.
 
 ## Commands
 
-- Install dependencies first: `pnpm install`
+- Install dependencies: `pnpm install`
 - Run relay: `pnpm dev:relay`
-- Run host: `pnpm dev:host`
 - Run client: `pnpm dev:client`
-- Build relay: `pnpm build:relay`
-- Build host: `pnpm build:host`
-- Build client: `pnpm build:client`
+- Run host dev server: `pnpm dev:host`
 - Build everything: `pnpm build`
+- Build host only: `pnpm build:host`
+- Run tests: `pnpm test`
 
-The repo dump does not include `node_modules`. Commands that rely on `tsc`, `vite`, or `tsx` will fail until dependencies are installed.
+The repo does not include a packaged runtime. Commands require local dependencies to be installed first.
 
 ## Configuration
 
-Host config currently comes from environment variables in `.env.example`:
+Primary environment variables live in `.env.example`:
 
 - `ADAPTER_MODE`
+- `HOST_SESSION_MODE`
 - `SESSION_TITLE`
 - `SESSION_ID`
 - `INITIAL_TASK`
@@ -51,6 +60,7 @@ Host config currently comes from environment variables in `.env.example`:
 - `RELAY_HOST`
 - `RELAY_PORT`
 - `RELAY_PUBLIC_BASE_URL`
+- `RELAY_CLIENT_BASE_URL`
 - `RELAY_PAIRING_TTL_MS`
 - `RELAY_ACCESS_TOKEN_TTL_MS`
 - `RELAY_VIEWER_TOKEN_TTL_MS`
@@ -60,47 +70,55 @@ Host config currently comes from environment variables in `.env.example`:
 - `CODEX_CWD`
 - `CODEX_RESUME_LAST`
 - `CODEX_RESUME_ID`
+- `TMUX_COMMAND`
+- `TMUX_OPEN_LOCAL_CLIENT`
 - `MAX_LOG_ENTRIES`
+- `MAX_TERMINAL_CHARS`
+- `TERMINAL_COLS`
+- `TERMINAL_ROWS`
 - `AUDIT_LOG_PATH`
 
-The client currently reads session details from the browser URL and browser storage:
-
-- `codex_remote_client_id`
-- `codex_remote_relay`
-- `codex_remote_access_token`
-
-Relay auth credentials are intentionally not checked into the repo. Set `RELAY_AUTH_EMAIL` and `RELAY_AUTH_PASSWORD` in your local environment before testing.
-
-The relay-generated URL is now a durable session URL. Pairing can still exist for first attach, but owner re-entry should work through authenticated `/attach`. If you change login, pairing, or viewer-token semantics, update the client bootstrap path in `apps/client/src/App.tsx` and the relay HTTP endpoints together.
+Relay credentials are intentionally not checked in. Keep them local.
 
 ## Editing Rules
 
-- When changing protocol messages or payload shape, update these together:
+- When changing protocol shape, update these together:
   - `packages/shared/src/types.ts`
   - `packages/shared/src/protocol.ts`
   - `packages/shared/src/schemas.ts`
-- Keep host and client behavior aligned. A new server message or state must have both a host emitter and client reducer/rendering path.
-- Keep relay, host, and client handshake shapes aligned. If you change session registration or WebSocket auth, update all three sides together.
-- Keep viewer/control semantics aligned. Relay decides who can write, the client must render that state clearly, and the host should not assume every connected client can type.
-- `session.resume` is a legacy message and should not drive new product work.
-- The client is not a real PWA yet. There is no manifest, service worker, install flow, or offline support.
-- The relay keeps session state in memory only. Do not assume durable storage or multi-node coordination exists.
-- Avoid documenting or shipping "production-ready remote control" claims without first adding persistent identity/session storage, stronger secret handling, and a real multi-user account system.
+- Keep relay, host, and client handshake behavior aligned.
+- Keep terminal transport behavior aligned across:
+  - `session.snapshot`
+  - `terminal.output`
+  - `terminal.input`
+  - `terminal.resize`
+- Do not reintroduce transcript-as-terminal fallback as the primary UX.
+- Do not document `codex-app-server` as the main product path unless the runtime actually switches back.
+- If you change tmux ownership behavior, validate both:
+  - local visible terminal continuity
+  - remote browser continuity
 
 ## Verification
 
-- For relay-only changes, run `pnpm build:relay`.
-- For host-only changes, run `pnpm build:host`.
-- For client-only changes, run `pnpm build:client`.
-- For protocol or cross-app changes, run `pnpm build`.
-- For auth/pairing/control changes, run both `pnpm build` and `pnpm test`.
-- When changing workspace flow, validate the `codex-app-server` path first. `fake` is useful for relay/auth smoke tests only.
-- If you modify adapter behavior, test the specific adapter you changed. Do not assume `fake`, `codex-cli`, and `codex-app-server` behave the same.
-- When working on attach flow, test the host-generated session URL path rather than a hand-built local socket URL.
+- For host-only changes: `pnpm build:host`
+- For client-only changes: `pnpm build:client`
+- For protocol or cross-app changes: `pnpm build`
+- For relay/auth/control changes: `pnpm build && pnpm test`
+
+Manual validation matters for this repo:
+
+1. Start relay, client, and host.
+2. Attach in the browser.
+3. Verify browser input reaches the local Codex terminal.
+4. Verify local output reaches the browser.
+5. Refresh the browser and reattach.
+6. Test mobile resize and keyboard behavior.
+7. Confirm the host remains the same tmux-owned session during reconnects.
 
 ## Current Gaps
 
-- Only protocol/session-store tests are present.
-- No lint scripts are defined.
-- The repo is reconstructed from a dump, so some bootstrap files were inferred rather than authored in the original source.
-- `packages/codex-protocol` is a placeholder until local schema generation is added.
+- Relay state is still in-memory only.
+- Auth is still single-account via env vars.
+- `tmux` is still an external dependency and should be bundled later.
+- Mobile resize behavior is still the biggest remaining usability risk.
+- There are only protocol/session-store tests today; there is no end-to-end automation for the live terminal flow.

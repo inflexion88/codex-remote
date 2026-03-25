@@ -1,16 +1,25 @@
 # Codex Remote
 
-Open-source secure remote workbench for local Codex sessions.
+Secure remote terminal for a local Codex session.
 
-The local host keeps Codex running on your machine, connects outbound to a relay, and the web client becomes a secure Farfield-class shell into that session. The primary path uses `codex app-server`, authenticated relay login, owner attach, and short-lived viewer tokens instead of exposing a local server or relying on a raw bearer control URL.
+`codex-remote` keeps Codex running on your machine, connects the host outbound to a relay, and exposes the same tmux-backed session in a browser. The current product direction is terminal-first: one host-owned Codex session, one local visible terminal, and one secure remote browser surface.
 
-## Workspace
+## Current Architecture
 
-- `apps/relay` - self-hostable HTTP/WebSocket relay for session registration and message fanout
-- `apps/host` - local bridge that owns the active Codex session and connects outbound to the relay
-- `apps/client` - web-first remote Codex workspace for desktop or mobile browsers
-- `packages/shared` - protocol, schemas, and shared domain types
-- `packages/codex-protocol` - placeholder wrapper for generated Codex app-server types
+- `apps/relay` - HTTP/WebSocket relay for auth, session registration, and host/client fanout
+- `apps/host` - local bridge that logs into the relay, launches Codex inside `tmux`, and streams a terminal session
+- `apps/client` - browser terminal UI for desktop and mobile
+- `packages/shared` - protocol, schemas, shared types, and message contracts
+
+### Primary runtime path
+
+- Host mode: `ADAPTER_MODE=codex-cli`
+- Session ownership: `tmux`
+- Browser surface: `xterm`
+- Access model: relay login plus owner attach
+- Networking: outbound-only from the host
+
+`tmux` is the current architectural fix for multi-client continuity. It prevents phone/browser resizing from directly resizing the one real Codex process. Right now `tmux` must exist on the machine. Long-term, this should be bundled or embedded so users do not need to install it manually.
 
 ## Quickstart
 
@@ -23,69 +32,85 @@ The local host keeps Codex running on your machine, connects outbound to a relay
 2. Start the relay:
 
    ```bash
-   RELAY_HOST=127.0.0.1 RELAY_PUBLIC_BASE_URL=http://127.0.0.1:8788 RELAY_CLIENT_BASE_URL=http://localhost:4173 pnpm dev:relay
+   RELAY_HOST=127.0.0.1 \
+   RELAY_PUBLIC_BASE_URL=http://127.0.0.1:8788 \
+   RELAY_CLIENT_BASE_URL=http://localhost:4177 \
+   pnpm dev:relay
    ```
 
-3. Start the local host in another terminal. The primary path is the app-server-backed workspace:
-
-   ```bash
-   ADAPTER_MODE=codex-app-server RELAY_HTTP_URL=http://127.0.0.1:8788 pnpm dev:host
-   ```
-
-   The host authenticates to the relay, registers a session, and prints:
-   - a pairing URL
-   - a pairing code
-   - a pairing expiry time
-
-4. Start the web client:
+3. Start the client:
 
    ```bash
    pnpm dev:client
    ```
 
-5. Open the session URL from the host output.
+4. Start the host from the project directory you want Codex to work in:
 
-   Before starting the relay and host, set `RELAY_AUTH_EMAIL` and `RELAY_AUTH_PASSWORD` in your shell or a local untracked env file. The repo does not ship a checked-in development password.
-
-   After login, the client attaches as the owner, receives a short-lived viewer token, and connects over WebSocket. The session URL can still carry a pairing code for first attach, but owner re-entry does not depend on constantly refreshing that code. A manual URL example looks like:
-
-   ```text
-   http://localhost:4173/?sessionId=<id>&pair=<pair-code>&relay=http://127.0.0.1:8788
+   ```bash
+   cd apps/host
+   ADAPTER_MODE=codex-cli \
+   HOST_SESSION_MODE=launch-new \
+   CODEX_COMMAND=codex \
+   CODEX_CWD=/absolute/path/to/project \
+   RELAY_HTTP_URL=http://127.0.0.1:8788 \
+   RELAY_AUTH_EMAIL=you@example.com \
+   RELAY_AUTH_PASSWORD=your-local-password \
+   SESSION_TITLE="CODEX" \
+   node dist/index.js
    ```
 
-## Notes
+5. Open the URL printed by the host.
 
-- `ADAPTER_MODE=codex-app-server` is the primary product direction and default host path.
-- `ADAPTER_MODE=codex-cli` remains available as a PTY compatibility path.
-- `ADAPTER_MODE=fake` still exists for isolated flow testing, but it is no longer the primary setup.
-- The client is now a Farfield-class shell with a thread sidebar, conversation center, and hidden utility drawer for activity/context.
-- The relay requires login before a phone/browser can attach to a session.
-- The first connected viewer gets control by default. Additional viewers are read-only until they take control.
-- The relay keeps session state in memory for now.
-- The host reconnects to the relay after transient disconnects and republishes a fresh snapshot on recovery.
-- New clients receive the relay's latest cached snapshot immediately, even if the host is temporarily offline.
+   Example:
+
+   ```text
+   http://127.0.0.1:4177/?sessionId=<session-id>&pair=<pair-code>&relay=http%3A%2F%2F127.0.0.1%3A8788
+   ```
+
+6. Log in with the relay credentials and attach.
+
+## What Works Today
+
+- Secure relay login before browser attach
+- Host-owned Codex session on the local machine
+- Local visible terminal plus browser terminal attached to the same tmux-backed session
+- Remote input and output through the browser terminal
+- Desktop browser terminal flow
+- Mobile terminal flow with reduced PTY resize churn
+- Durable owner re-entry by session ID
+
+## Runtime Notes
+
+- The default session ID is stable per machine hostname.
+- The host prints a pair URL and pair code, but owner re-entry should work through authenticated attach even after the initial pair flow.
+- `scripts/fix-node-pty.mjs` runs on install to repair the bundled `node-pty` helper permissions on macOS.
+- The browser terminal intentionally keeps a bounded live tail. It is not meant to render unlimited full-session scrollback by default.
 
 ## Verification
+
+Build and test:
 
 ```bash
 pnpm build
 pnpm test
 ```
 
-Manual runtime checks still matter:
+Manual smoke test:
 
-- Start the relay, host, and client with the commands above.
-- Open the host-generated pair URL in a browser.
-- Confirm login is required before the workspace connects.
-- Confirm attach yields the app-server shell, thread list, conversation history, and activity drawer.
-- Confirm a second browser connects as read-only and must explicitly take control before typing.
-- Refresh the client and confirm the session snapshot reloads.
-- Stop the relay briefly and confirm the host reconnects after the relay returns.
+1. Start relay, client, and host.
+2. Open the host-generated URL.
+3. Confirm login is required.
+4. Confirm the browser terminal attaches and shows the live Codex session.
+5. Type a short prompt in the browser terminal and confirm it appears in the local terminal too.
+6. Confirm `Enter`, `Ctrl+C`, arrows, and Backspace work.
+7. Refresh the browser and confirm the session reattaches.
+8. On mobile, open and close the keyboard and confirm the terminal remains usable.
 
 ## Known Limitations
 
-- The relay is in-memory only. Restarting it drops registered sessions.
-- The relay currently uses a single configured account from environment variables, not a multi-user account system or persistent identity store.
-- The web client is responsive, but it is not a packaged native mobile app or a full PWA yet.
-- Exact attach-to-this-already-running terminal tab is still not available. The supported foundation is a Codex app-server-backed session plus optional PTY compatibility mode.
-- `command/exec` is not yet surfaced as a first-class drawer pane in the client.
+- `tmux` is currently an external dependency. It should be bundled later.
+- The relay is still in-memory only.
+- Auth is still single-account via environment variables, not a real multi-user account system.
+- Mobile resize behavior is improved, but still needs hardening before calling it finished.
+- The client is a browser terminal, not a packaged native mobile app.
+- `ADAPTER_MODE=codex-app-server`, `codex-live`, and `fake` still exist in the codebase, but they are not the primary product path.
